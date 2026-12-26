@@ -18,6 +18,7 @@ import {
 import { setTimeout as sleep } from 'node:timers/promises';
 import { unchangedCondition, whereCondition } from './conditions.ts';
 import { UniqueConstraintError } from './errors.ts';
+import { rowKey } from './keys.ts';
 import { matches, type Row, type SortBy, sortRows } from './where.ts';
 
 /** The fields of a model that each index looks up. */
@@ -94,7 +95,9 @@ export function dynamodbAdapter({
       transaction: false,
     },
     adapter: ({ schema, getDefaultModelName, getDefaultFieldName }): CustomAdapter => {
-      const partition = (model: string): string => `${keyPrefix}${model}`;
+      const keyOf = (model: string, id: string) => rowKey({ keyPrefix, model, id });
+
+      const partition = (model: string): string => keyOf(model, '').pk;
 
       const valuePartition = (model: string, field: string, value: string): string =>
         `${partition(model)}#${field}#${value}`;
@@ -160,8 +163,7 @@ export function dynamodbAdapter({
           ...row,
           ...Object.fromEntries(indexAttributes),
           ...ttlOf(target, row),
-          pk: partition(target.model),
-          sk: id,
+          ...keyOf(target.model, id),
         };
       };
 
@@ -173,7 +175,8 @@ export function dynamodbAdapter({
       };
 
       const getRow = async (model: string, id: string): Promise<Row | undefined> => {
-        const item = await getItem(partition(model), id);
+        const { pk, sk } = keyOf(model, id);
+        const item = await getItem(pk, sk);
         return item === undefined ? undefined : toRow(item);
       };
 
@@ -368,7 +371,7 @@ export function dynamodbAdapter({
           {
             Delete: {
               TableName: tableName,
-              Key: { pk: partition(target.model), sk: String(row['id']) },
+              Key: keyOf(target.model, String(row['id'])),
               ...unchangedCondition(row, [...guardedFields, ...held]),
             },
           },
@@ -505,7 +508,7 @@ export function dynamodbAdapter({
         ];
         return new UpdateCommand({
           TableName: tableName,
-          Key: { pk: partition(target.model), sk: String(row['id']) },
+          Key: keyOf(target.model, String(row['id'])),
           UpdateExpression: `SET ${assignments.join(', ')}`,
           ConditionExpression: clauses.join(' AND '),
           ExpressionAttributeNames: names,

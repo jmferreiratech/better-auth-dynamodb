@@ -1,8 +1,12 @@
-import { type DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  type DynamoDBDocumentClient,
+  PutCommand,
+  TransactWriteCommand,
+} from '@aws-sdk/lib-dynamodb';
 import { betterAuth, type BetterAuthOptions } from 'better-auth';
 import { phoneNumber } from 'better-auth/plugins';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { dynamodbAdapter, UniqueConstraintError } from '../src/index.ts';
+import { dynamodbAdapter, rowKey, UniqueConstraintError } from '../src/index.ts';
 import { createTestTable, type TestTable } from './support/table.ts';
 
 let table: TestTable;
@@ -15,7 +19,10 @@ afterEach(async () => {
   await table.drop();
 });
 
-const OPTIONS: BetterAuthOptions = { rateLimit: { storage: 'database' } };
+const OPTIONS: BetterAuthOptions = {
+  rateLimit: { storage: 'database' },
+  user: { additionalFields: { disabled: { type: 'boolean', required: false, input: false } } },
+};
 
 function createAdapter(options: Partial<Parameters<typeof dynamodbAdapter>[0]> = {}) {
   return dynamodbAdapter({ client: table.client, tableName: table.tableName, ...options })(OPTIONS);
@@ -276,6 +283,36 @@ describe('storage', () => {
         }),
         { pk: 'AUTH#user#email#ada@example.com', sk: 'unique', rowId: ada.id },
       ]),
+    );
+  });
+
+  it("keeps an application's own change to a user, made during an update", async () => {
+    const adapter = createAdapter({ keyPrefix: 'AUTH#' });
+    const ada = await createUser(adapter, 'ada@example.com');
+    beforeFirstWrite(table.client, () =>
+      table.client.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: table.tableName,
+                Key: rowKey({ keyPrefix: 'AUTH#', model: 'user', id: ada.id }),
+                UpdateExpression: 'SET #disabled = :disabled',
+                ConditionExpression: 'attribute_exists(pk)',
+                ExpressionAttributeNames: { '#disabled': 'disabled' },
+                ExpressionAttributeValues: { ':disabled': true },
+              },
+            },
+            { Put: { TableName: table.tableName, Item: { pk: 'AUDIT', sk: '1' } } },
+          ],
+        }),
+      ),
+    );
+
+    await adapter.update({ model: 'user', where: byId(ada.id), update: { name: 'Ada L.' } });
+
+    expect(await table.items()).toContainEqual(
+      expect.objectContaining({ pk: 'AUTH#user', name: 'Ada L.', disabled: true }),
     );
   });
 

@@ -118,6 +118,28 @@ These fields are indexed by default:
 A plugin with other frequent lookups gets them through `indexes`. With the phone number plugin, for
 example: `indexes: { user: { gsi1: 'email', gsi2: 'phoneNumber' } }`.
 
+### Write to a row in your own transaction
+
+`rowKey` gives the key of a row, to change it together with other data:
+
+```ts
+import { rowKey } from '@jmferreiratech/better-auth-dynamodb';
+
+const disableUser = {
+  Update: {
+    TableName: 'auth',
+    Key: rowKey({ model: 'user', id: userId }), // and `keyPrefix`, if the adapter has one
+    UpdateExpression: 'SET disabled = :disabled',
+    ConditionExpression: 'attribute_exists(pk)',
+    ExpressionAttributeValues: { ':disabled': true },
+  },
+};
+```
+
+Declare the field in Better Auth's `additionalFields`, so that a concurrent update by the adapter
+notices the change. Do not change an indexed field, a unique field or `expiresAt` this way: their
+keys, markers and TTL would no longer match.
+
 ## Good to know
 
 - **Unique fields.** Every field the schema marks as unique has a marker, except `session.token`,
