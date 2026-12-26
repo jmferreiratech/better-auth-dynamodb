@@ -1,0 +1,6 @@
+# A local AWS emulator: the tests run against a real DynamoDB API.
+services:
+  floci:
+    image: floci/floci:2.4.0
+    ports:
+      - '4566:4566'
