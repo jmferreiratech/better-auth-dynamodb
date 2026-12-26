@@ -11,6 +11,10 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The oldest version the package supports, and the one it is developed on.
+        node: [22, 24]
     services:
       # Local AWS emulator: the tests run against a real DynamoDB API.
       floci:
@@ -21,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version-file: .nvmrc
+          node-version: ${{ matrix.node }}
       # pnpm 12 ships a native binary that corepack cannot launch; install it with npm.
       - run: npm install -g pnpm@12.15.0
       - run: pnpm install --frozen-lockfile
