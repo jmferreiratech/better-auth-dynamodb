@@ -16,7 +16,10 @@ const COMPARATORS: Partial<Record<string, string>> = {
   gte: '>=',
 };
 
-/** A condition that holds while the row exists with these fields as they were read. */
+/**
+ * A condition that holds while the row exists with these fields as they were
+ * read. DynamoDB allows 4 KB of expression, hence the short placeholders.
+ */
 export function unchangedCondition(row: Row, fields: readonly string[]) {
   const { clauses, names, values }: Expression = {
     clauses: ['attribute_exists(#pk)'],
@@ -24,15 +27,18 @@ export function unchangedCondition(row: Row, fields: readonly string[]) {
     values: {},
   };
   [...new Set(fields)].forEach((field, position) => {
-    const name = `#g${String(position)}`;
+    const name = `#${String(position)}`;
+    const value = row[field];
     names[name] = field;
-    if (row[field] == null) {
+    if (value === undefined) {
+      clauses.push(`attribute_not_exists(${name})`);
+    } else if (value === null) {
       values[':null'] = 'NULL';
-      clauses.push(`(attribute_not_exists(${name}) OR attribute_type(${name}, :null))`);
-      return;
+      clauses.push(`attribute_type(${name}, :null)`);
+    } else {
+      values[`:${String(position)}`] = value;
+      clauses.push(`${name} = :${String(position)}`);
     }
-    values[`:g${String(position)}`] = row[field];
-    clauses.push(`${name} = :g${String(position)}`);
   });
   return {
     ConditionExpression: clauses.join(' AND '),
@@ -52,24 +58,26 @@ export function whereCondition(where: readonly CleanedWhere[]): Expression | und
     values: {},
   };
   for (const [position, clause] of where.entries()) {
+    if (position > 0 && clause.connector === 'OR') return undefined;
     const value = clause.value instanceof Date ? clause.value.toISOString() : clause.value;
     const operator = clause.operator ?? 'eq';
+    const name = `#w${String(position)}`;
+    const placeholder = `:w${String(position)}`;
+    if (value === null && operator === 'eq') {
+      condition.names[name] = clause.field;
+      condition.values[':null'] = 'NULL';
+      condition.clauses.push(`(attribute_not_exists(${name}) OR attribute_type(${name}, :null))`);
+      continue;
+    }
     const comparator = COMPARATORS[operator];
     const comparable =
       typeof value === 'string' ||
       typeof value === 'number' ||
       (typeof value === 'boolean' && operator === 'eq');
-    if (
-      comparator === undefined ||
-      !comparable ||
-      clause.mode === 'insensitive' ||
-      (position > 0 && clause.connector === 'OR')
-    ) {
-      return undefined;
-    }
-    condition.names[`#w${String(position)}`] = clause.field;
-    condition.values[`:w${String(position)}`] = value;
-    condition.clauses.push(`#w${String(position)} ${comparator} :w${String(position)}`);
+    if (comparator === undefined || !comparable || clause.mode === 'insensitive') return undefined;
+    condition.names[name] = clause.field;
+    condition.values[placeholder] = value;
+    condition.clauses.push(`${name} ${comparator} ${placeholder}`);
   }
   return condition;
 }

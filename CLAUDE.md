@@ -21,12 +21,14 @@ local AWS emulator: `docker compose up -d`.
 
 - `src/adapter.ts`: the adapter, built with Better Auth's `createAdapterFactory`.
 - `src/conditions.ts`: DynamoDB condition expressions.
+- `src/keys.ts`: the keys of rows.
 - `src/where.ts`: Better Auth's where clauses and sorting, in memory.
 
 Rules to keep:
 
 - No `Scan`. A test checks it.
-- An index only says where a row is; what it holds comes from a consistent read of the table.
+- A public request must never cause a read of a whole partition, found or not. A test counts the rows.
+- An index lags. It only says where a row is; what it holds comes from a consistent read of the table.
 - Every write is conditioned on the row being as it was read, or is a native `UpdateItem`.
 - A row and the markers of its unique fields are written in one transaction.
 - The stored format is public: a change to keys or markers needs a migration and a major version

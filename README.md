@@ -3,8 +3,9 @@
 A DynamoDB adapter for [Better Auth](https://better-auth.com).
 
 - **One table, two indexes.** It can be a table of its own or one shared with other data.
-- **Never scans.** A lookup by `id` or by an indexed field reads only the rows it needs. Any other
-  query reads the partition of its model and filters in memory.
+- **Never scans.** A lookup by `id`, by a unique field or by an indexed field reads only the rows it
+  finds, and none when there is no match. Any other query reads the partition of its model and
+  filters in memory.
 - **Unique fields are unique in the table.** Of two concurrent sign-ups with the same email, one fails.
 - **Safe under concurrency.** An update never brings back a row deleted in the meantime, a one-time
   code is consumed once, and counters are incremented by DynamoDB itself.
@@ -58,7 +59,8 @@ The adapter does not create the table. It needs these string keys:
 | Index `gsi2` | `gsi2pk`      | `gsi2sk` |
 
 The adapter reads only keys from the indexes, so a `KEYS_ONLY` projection is enough. Turn TTL on for
-the attribute `ttl` to have DynamoDB delete expired sessions and verifications.
+the attribute `ttl` to have DynamoDB delete expired sessions and verifications. Rows of other models
+never get a TTL, even with an `expiresAt`.
 
 In Terraform or OpenTofu:
 
@@ -142,17 +144,27 @@ keys, markers and TTL would no longer match.
 
 ## Good to know
 
-- **Unique fields.** Every field the schema marks as unique has a marker, except `session.token`,
-  which is a long random value. A write that would repeat a value throws `UniqueConstraintError`. A row
-  written without this adapter has no marker until its unique field changes, so write rows only
-  through the adapter.
+- **Unique fields.** Every field or index the schema marks as unique has a marker. A write that would
+  repeat a value throws `UniqueConstraintError`. A row written without this adapter has no marker, so
+  a lookup by a unique field finds it only if that field is also indexed.
+- **Index lag.** DynamoDB updates indexes a moment after the table. A lookup by an indexed field that
+  finds nothing asks again for about a third of a second. One that finds some rows does not wait, so a
+  list, such as the sessions of a user, can miss a row written an instant before. Unique fields, such
+  as `user.email` and `session.token`, do not depend on indexes, and neither do `updateMany` and
+  `deleteMany`: ending every session of a user misses none that was already written.
 - **Transactions.** DynamoDB has no interactive transactions, so the adapter declares
   `transaction: false`, and Better Auth runs multi-step operations one after the other.
 - **Large models.** All rows of a model share one partition. That suits small and medium apps: one
-  partition takes about 1,000 writes per second, and a query that no index serves reads it whole.
+  partition takes about 1,000 writes per second, and a query that no index serves, an
+  `updateMany` or a `deleteMany` reads it whole.
 - **Expired verifications.** Better Auth deletes them with a query that no index serves. With TTL on,
   `verification: { disableCleanup: true }` avoids that read.
-- **Ids** are Better Auth's generated strings. Numeric ids are not supported.
+- **Rate limits.** With `rateLimit.storage: 'database'`, Better Auth prunes old counters with a query
+  that no index serves. A site with many visitors is better served by a `secondaryStorage`.
+- **Reserved names.** A field cannot be stored as `pk`, `sk`, `ttl` or a key of the two indexes. The
+  adapter refuses such a schema.
+- **Ids** are Better Auth's generated strings. Numeric ids and
+  `generateId: false` are not supported.
 
 ## Develop
 

@@ -1,8 +1,6 @@
 import {
-  DeleteCommand,
   type DynamoDBDocumentClient,
   GetCommand,
-  PutCommand,
   QueryCommand,
   type QueryCommandInput,
   TransactWriteCommand,
@@ -15,10 +13,11 @@ import {
   createAdapterFactory,
   type CustomAdapter,
 } from 'better-auth/adapters';
+import type { BetterAuthDBSchema } from 'better-auth/db';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { unchangedCondition, whereCondition } from './conditions.ts';
 import { UniqueConstraintError } from './errors.ts';
-import { rowKey } from './keys.ts';
+import { keyValue, rowKey } from './keys.ts';
 import { matches, type Row, type SortBy, sortRows } from './where.ts';
 
 /** The fields of a model that each index looks up. */
@@ -37,8 +36,8 @@ export interface DynamoDBAdapterOptions {
 type IndexName = 'gsi1' | 'gsi2';
 type WriteOperation = NonNullable<TransactWriteCommandInput['TransactItems']>[number];
 
-/** `stale`: the row is not as it was read. `busy`: another transaction holds an item. */
-type WriteResult = 'written' | 'stale' | 'duplicate' | 'busy';
+/** `changed`: the row or a marker is not as it was read. `busy`: another transaction holds an item. */
+type WriteResult = 'written' | 'changed' | 'duplicate' | 'busy';
 
 interface ModelTarget {
   readonly model: string;
@@ -55,16 +54,16 @@ const DEFAULT_INDEXES: Readonly<Record<string, IndexedFields>> = {
   apikey: { gsi1: 'key', gsi2: 'referenceId' },
 };
 
-/** Unique in the schema, but long random values: a marker would only add cost. */
-const UNGUARDED_UNIQUE_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  session: ['token'],
-};
+/** The models whose rows DynamoDB deletes after `expiresAt`: past it, nothing needs them. */
+const EXPIRING_MODELS: readonly string[] = ['session', 'verification'];
 
 const INDEX_NAMES: readonly IndexName[] = ['gsi1', 'gsi2'];
 const STORAGE_ATTRIBUTES = ['pk', 'sk', 'gsi1pk', 'gsi1sk', 'gsi2pk', 'gsi2sk', 'ttl'];
 const MARKER_SORT_KEY = 'unique';
 const MAX_WRITE_ATTEMPTS = 12;
 const MAX_BACKOFF_MS = 200;
+/** Waits before asking an index again, which may lag behind a row just written. */
+const INDEX_RETRY_MS = [50, 100, 200];
 
 /**
  * Better Auth's storage on one DynamoDB table. A row of a model is the item
@@ -95,12 +94,14 @@ export function dynamodbAdapter({
       transaction: false,
     },
     adapter: ({ schema, getDefaultModelName, getDefaultFieldName }): CustomAdapter => {
+      refuseReservedNames(schema);
+
       const keyOf = (model: string, id: string) => rowKey({ keyPrefix, model, id });
 
       const partition = (model: string): string => keyOf(model, '').pk;
 
       const valuePartition = (model: string, field: string, value: string): string =>
-        `${partition(model)}#${field}#${value}`;
+        `${partition(model)}#${field}#${keyValue(value)}`;
 
       const defaultModelOf = ({ model, modelKey }: ModelTarget): string =>
         modelKey ?? getDefaultModelName(model);
@@ -119,14 +120,18 @@ export function dynamodbAdapter({
           return field === undefined ? [] : [{ index, field }];
         });
 
-      const uniqueFields = (target: ModelTarget): string[] => {
-        const model = defaultModelOf(target);
-        return Object.entries(schema[model]?.fields ?? {})
-          .filter(
-            ([field, attributes]) =>
-              attributes.unique === true && !UNGUARDED_UNIQUE_FIELDS[model]?.includes(field),
-          )
-          .map(([field, attributes]) => attributes.fieldName ?? field);
+      /** The stored fields of each unique constraint, declared on a field or on the model. */
+      const uniqueConstraints = (target: ModelTarget): string[][] => {
+        const table = schema[defaultModelOf(target)];
+        const declared = [
+          ...Object.entries(table?.fields ?? {}).flatMap(([field, { unique }]) =>
+            unique === true ? [[field]] : [],
+          ),
+          ...(table?.indexes ?? []).flatMap(({ fields, unique }) =>
+            unique === true ? [[...fields]] : [],
+          ),
+        ].map((fields) => fields.map((field) => storedFieldName(target, field) ?? field));
+        return [...new Map(declared.map((fields) => [fields.join('+'), fields])).values()];
       };
 
       /** Keeps only the selected fields; `select` names them as the schema does. */
@@ -140,8 +145,13 @@ export function dynamodbAdapter({
         );
       };
 
+      const expiryField = (target: ModelTarget): string | undefined =>
+        EXPIRING_MODELS.includes(defaultModelOf(target))
+          ? storedFieldName(target, 'expiresAt')
+          : undefined;
+
       const ttlOf = (target: ModelTarget, row: Row): { ttl?: number } => {
-        const field = storedFieldName(target, 'expiresAt');
+        const field = expiryField(target);
         const ttl = field === undefined ? undefined : epochSeconds(row[field]);
         return ttl === undefined ? {} : { ttl };
       };
@@ -223,56 +233,104 @@ export function dynamodbAdapter({
         return rows.filter((row) => row !== undefined);
       };
 
+      /** The key of the marker a row holds for a constraint; none when a field is empty. */
+      const markerKey = (model: string, fields: readonly string[], row: Row) => {
+        const values = fields.map((field) => row[field]);
+        if (values.some((value) => value == null)) return undefined;
+        const value = values.length === 1 ? String(values[0]) : JSON.stringify(values);
+        return { pk: valuePartition(model, fields.join('+'), value), sk: MARKER_SORT_KEY };
+      };
+
+      /**
+       * The row that holds a unique value. The marker answers for every row this
+       * adapter wrote, without the lag of an index; one written before markers
+       * existed is found only through an index.
+       */
+      const uniqueRow = async (
+        target: ModelTarget,
+        field: string,
+        value: string,
+      ): Promise<Row[]> => {
+        const key = markerKey(target.model, [field], { [field]: value });
+        const marker = key === undefined ? undefined : await getItem(key.pk, key.sk);
+        if (marker !== undefined) {
+          const row = await getRow(target.model, String(marker['rowId']));
+          return row === undefined ? [] : [row];
+        }
+        const indexed = indexedFields(target).find((candidate) => candidate.field === field);
+        return indexed === undefined ? [] : indexedRows(target.model, indexed.index, field, value);
+      };
+
+      /**
+       * The rows a where clause matches. An index may not have a row written a
+       * moment ago: a read that finds nothing asks again for a short while, and
+       * one that must miss no row (`complete`) reads the model's partition.
+       */
       const findRows = async (
         target: ModelTarget,
         where: readonly CleanedWhere[],
+        { complete = false }: { complete?: boolean } = {},
       ): Promise<Row[]> => {
         const { model } = target;
-        const [only] = where;
-        if (
-          where.length === 1 &&
-          only !== undefined &&
-          isExactString(only) &&
-          only.field === 'id'
-        ) {
-          const row = await getRow(model, only.value);
-          return row === undefined ? [] : [row];
+        const exact = where.some((clause) => clause.connector === 'OR')
+          ? []
+          : where.filter(isExactString);
+
+        const id = exact.find((clause) => clause.field === 'id');
+        if (id !== undefined) {
+          const row = await getRow(model, id.value);
+          return row !== undefined && matches(row, where) ? [row] : [];
         }
 
-        const lookup = indexLookup(where, indexedFields(target));
-        if (lookup !== undefined) {
-          const rows = await indexedRows(model, lookup.index, lookup.field, lookup.value);
-          const found = rows.filter((row) => matches(row, where));
-          // An index that has not caught up yet must not hide a row that exists.
-          if (found.length > 0) return found;
+        const singleFields = uniqueConstraints(target).flatMap((fields) =>
+          fields.length === 1 ? fields : [],
+        );
+        const unique = exact.find((clause) => singleFields.includes(clause.field));
+        if (unique !== undefined) {
+          const rows = await uniqueRow(target, unique.field, unique.value);
+          return rows.filter((row) => matches(row, where));
+        }
+
+        const indexed = complete ? undefined : indexLookup(exact, indexedFields(target));
+        if (indexed !== undefined) {
+          for (const wait of [0, ...INDEX_RETRY_MS]) {
+            if (wait > 0) await sleep(wait);
+            const rows = await indexedRows(model, indexed.index, indexed.field, indexed.value);
+            const found = rows.filter((row) => matches(row, where));
+            if (found.length > 0) return found;
+          }
+          return [];
         }
 
         const rows = await partitionRows(model);
         return rows.filter((row) => matches(row, where));
       };
 
-      const markerKey = (model: string, field: string, value: unknown) => ({
-        pk: valuePartition(model, field, String(value)),
-        sk: MARKER_SORT_KEY,
-      });
-
       /** Takes a unique value for a row. An expired marker is free: TTL deletes late. */
-      const claimMarker = (target: ModelTarget, row: Row, field: string): WriteOperation => ({
-        Put: {
-          TableName: tableName,
-          Item: {
-            ...markerKey(target.model, field, row[field]),
-            rowId: String(row['id']),
-            ...ttlOf(target, row),
-          },
-          ConditionExpression: 'attribute_not_exists(#pk) OR #rowId = :rowId OR #ttl < :now',
-          ExpressionAttributeNames: { '#pk': 'pk', '#rowId': 'rowId', '#ttl': 'ttl' },
-          ExpressionAttributeValues: {
-            ':rowId': String(row['id']),
-            ':now': Math.floor(Date.now() / 1000),
-          },
-        },
-      });
+      const claimMarkers = (
+        target: ModelTarget,
+        row: Row,
+        constraints: readonly string[][],
+      ): WriteOperation[] =>
+        constraints.flatMap((fields) => {
+          const key = markerKey(target.model, fields, row);
+          if (key === undefined) return [];
+          const rowId = String(row['id']);
+          return [
+            {
+              Put: {
+                TableName: tableName,
+                Item: { ...key, rowId, ...ttlOf(target, row) },
+                ConditionExpression: 'attribute_not_exists(#pk) OR #rowId = :rowId OR #ttl < :now',
+                ExpressionAttributeNames: { '#pk': 'pk', '#rowId': 'rowId', '#ttl': 'ttl' },
+                ExpressionAttributeValues: {
+                  ':rowId': rowId,
+                  ':now': Math.floor(Date.now() / 1000),
+                },
+              },
+            },
+          ];
+        });
 
       /**
        * Frees the unique values a row holds. A row written before markers
@@ -281,40 +339,61 @@ export function dynamodbAdapter({
       const releaseMarkers = async (
         target: ModelTarget,
         row: Row,
-        fields: readonly string[],
+        constraints: readonly string[][],
       ): Promise<WriteOperation[]> => {
-        const id = String(row['id']);
+        const rowId = String(row['id']);
         const operations = await Promise.all(
-          fields.map(async (field): Promise<WriteOperation[]> => {
-            const key = markerKey(target.model, field, row[field]);
-            const marker = await getItem(key.pk, key.sk);
-            return marker?.['rowId'] === id ? [{ Delete: { TableName: tableName, Key: key } }] : [];
+          constraints.map(async (fields): Promise<WriteOperation[]> => {
+            const key = markerKey(target.model, fields, row);
+            const marker = key === undefined ? undefined : await getItem(key.pk, key.sk);
+            if (marker?.['rowId'] !== rowId) return [];
+            return [
+              {
+                Delete: {
+                  TableName: tableName,
+                  Key: key,
+                  ConditionExpression: '#rowId = :rowId',
+                  ExpressionAttributeNames: { '#rowId': 'rowId' },
+                  ExpressionAttributeValues: { ':rowId': rowId },
+                },
+              },
+            ];
           }),
         );
         return operations.flat();
       };
 
-      /** Writes a row, always the first operation, together with its markers. */
+      /**
+       * Writes a row together with its markers. Even a row alone goes in a
+       * transaction: the SDK gives each one a token, so a retry after a lost
+       * answer does not find its own write and take it for another writer's.
+       */
       const write = async (
         row: WriteOperation,
         markers: WriteOperation[],
       ): Promise<WriteResult> => {
         try {
-          if (markers.length > 0) {
-            await client.send(new TransactWriteCommand({ TransactItems: [row, ...markers] }));
-          } else if (row.Put !== undefined) {
-            await client.send(new PutCommand(row.Put));
-          } else if (row.Delete !== undefined) {
-            await client.send(new DeleteCommand(row.Delete));
-          }
+          await client.send(new TransactWriteCommand({ TransactItems: [row, ...markers] }));
           return 'written';
         } catch (error) {
-          return failedWrite(error);
+          const [rowCode, ...markerCodes] = cancellationCodes(error);
+          const failed = markers.filter(
+            (_, position) => markerCodes[position] === 'ConditionalCheckFailed',
+          );
+          if (rowCode === 'ConditionalCheckFailed') return 'changed';
+          if (failed.some((marker) => marker.Put !== undefined)) return 'duplicate';
+          if (failed.length > 0) return 'changed';
+          if ([rowCode, ...markerCodes].includes('TransactionConflict')) return 'busy';
+          throw error;
         }
       };
 
       const insert = async (target: ModelTarget, row: Row): Promise<void> => {
-        const held = uniqueFields(target).filter((field) => row[field] != null);
+        if (typeof row['id'] !== 'string' || row['id'] === '') {
+          throw new Error(
+            `A row of ${target.model} has no id: DynamoDB generates none, so leave ids to Better Auth`,
+          );
+        }
         for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt += 1) {
           await backOff(attempt);
           const result = await write(
@@ -326,7 +405,7 @@ export function dynamodbAdapter({
                 ExpressionAttributeNames: { '#pk': 'pk' },
               },
             },
-            held.map((field) => claimMarker(target, row, field)),
+            claimMarkers(target, row, uniqueConstraints(target)),
           );
           if (result === 'written') return;
           if (result !== 'busy') throw new UniqueConstraintError(target.model);
@@ -334,48 +413,58 @@ export function dynamodbAdapter({
         throw gaveUp(target);
       };
 
-      /** Replaces a row unless the guarded fields changed since it was read. */
+      /**
+       * Every field the row could hold: those it has, and those of the schema
+       * another writer may have added since it was read.
+       */
+      const everyField = (target: ModelTarget, row: Row): string[] => {
+        const schemaFields = Object.entries(schema[defaultModelOf(target)]?.fields ?? {}).map(
+          ([field, attributes]) => attributes.fieldName ?? field,
+        );
+        return [...Object.keys(row), ...schemaFields];
+      };
+
+      /** Replaces a row, whole, only if it is still as it was read. */
       const replaceIfUnchanged = async (
         target: ModelTarget,
         before: Row,
         after: Row,
-        guardedFields: readonly string[],
       ): Promise<boolean> => {
-        const changed = uniqueFields(target).filter((field) => before[field] !== after[field]);
-        const released = changed.filter((field) => before[field] != null);
-        const claimed = changed.filter((field) => after[field] != null);
+        const constraints = uniqueConstraints(target);
+        const moved = constraints.filter(
+          (fields) =>
+            markerKey(target.model, fields, before)?.pk !==
+            markerKey(target.model, fields, after)?.pk,
+        );
+        // A marker lives as long as its row, so a new expiry is written to all of them.
+        const expiryChanged = ttlOf(target, before).ttl !== ttlOf(target, after).ttl;
         const result = await write(
           {
             Put: {
               TableName: tableName,
               Item: toItem(target, after),
-              ...unchangedCondition(before, [...guardedFields, ...changed]),
+              ...unchangedCondition(before, everyField(target, before)),
             },
           },
           [
-            ...(await releaseMarkers(target, before, released)),
-            ...claimed.map((field) => claimMarker(target, after, field)),
+            ...(await releaseMarkers(target, before, moved)),
+            ...claimMarkers(target, after, expiryChanged ? constraints : moved),
           ],
         );
         if (result === 'duplicate') throw new UniqueConstraintError(target.model);
         return result === 'written';
       };
 
-      const deleteIfUnchanged = async (
-        target: ModelTarget,
-        row: Row,
-        guardedFields: readonly string[],
-      ): Promise<boolean> => {
-        const held = uniqueFields(target).filter((field) => row[field] != null);
+      const deleteIfUnchanged = async (target: ModelTarget, row: Row): Promise<boolean> => {
         const result = await write(
           {
             Delete: {
               TableName: tableName,
               Key: keyOf(target.model, String(row['id'])),
-              ...unchangedCondition(row, [...guardedFields, ...held]),
+              ...unchangedCondition(row, everyField(target, row)),
             },
           },
-          await releaseMarkers(target, row, held),
+          await releaseMarkers(target, row, uniqueConstraints(target)),
         );
         return result === 'written';
       };
@@ -422,17 +511,6 @@ export function dynamodbAdapter({
         throw gaveUp(target);
       };
 
-      /**
-       * Every field the row could hold: those it has, and those of the schema
-       * another writer may have added since it was read.
-       */
-      const everyField = (target: ModelTarget, row: Row): string[] => {
-        const schemaFields = Object.entries(schema[defaultModelOf(target)]?.fields ?? {}).map(
-          ([field, attributes]) => attributes.fieldName ?? field,
-        );
-        return [...Object.keys(row), ...schemaFields];
-      };
-
       const updateRow = (
         target: ModelTarget,
         where: readonly CleanedWhere[],
@@ -441,9 +519,7 @@ export function dynamodbAdapter({
       ): Promise<Row | undefined> =>
         writeRead(target, where, row, async (current) => {
           const after = { ...current, ...update };
-          return (await replaceIfUnchanged(target, current, after, everyField(target, current)))
-            ? after
-            : undefined;
+          return (await replaceIfUnchanged(target, current, after)) ? after : undefined;
         });
 
       const deleteRow = (
@@ -452,13 +528,7 @@ export function dynamodbAdapter({
         row: Row,
       ): Promise<Row | undefined> =>
         writeRead(target, where, row, async (current) =>
-          (await deleteIfUnchanged(
-            target,
-            current,
-            where.map((clause) => clause.field),
-          ))
-            ? current
-            : undefined,
+          (await deleteIfUnchanged(target, current)) ? current : undefined,
         );
 
       /**
@@ -477,8 +547,8 @@ export function dynamodbAdapter({
         const condition = whereCondition(where);
         const derivedFrom = [
           ...indexedFields(target).map(({ field }) => field),
-          ...uniqueFields(target),
-          storedFieldName(target, 'expiresAt'),
+          ...uniqueConstraints(target).flat(),
+          expiryField(target),
         ];
         const changed = [...Object.keys(increment), ...Object.keys(set)];
         const counters = Object.keys(increment);
@@ -574,7 +644,7 @@ export function dynamodbAdapter({
 
         updateMany: async ({ model, modelKey, where, update }) => {
           const target = { model, modelKey };
-          const rows = await findRows(target, where);
+          const rows = await findRows(target, where, { complete: true });
           return countWritten(rows.map((row) => updateRow(target, where, row, update)));
         },
 
@@ -587,7 +657,7 @@ export function dynamodbAdapter({
 
         deleteMany: async ({ model, modelKey, where }) => {
           const target = { model, modelKey };
-          const rows = await findRows(target, where);
+          const rows = await findRows(target, where, { complete: true });
           return countWritten(rows.map((row) => deleteRow(target, where, row)));
         },
 
@@ -597,9 +667,8 @@ export function dynamodbAdapter({
           where,
         }: ModelTarget & { where: CleanedWhere[] }) => {
           const target = { model, modelKey };
-          const guarded = where.map((clause) => clause.field);
           const consumed = await writeFirstMatch(target, where, async (row) =>
-            (await deleteIfUnchanged(target, row, guarded)) ? row : undefined,
+            (await deleteIfUnchanged(target, row)) ? row : undefined,
           );
           return consumed as T | null;
         },
@@ -619,16 +688,11 @@ export function dynamodbAdapter({
           const assigned = Object.fromEntries(
             Object.entries(set).filter(([, value]) => value !== undefined),
           );
-          const guarded = [
-            ...where.map((clause) => clause.field),
-            ...Object.keys(increment),
-            ...Object.keys(assigned),
-          ];
           const incremented = await writeFirstMatch(target, where, async (row) => {
             const native = nativeIncrement(target, where, row, increment, assigned);
             if (native !== undefined) return updateUnlessConditionFails(client, native);
             const after = { ...row, ...addTo(row, increment), ...assigned };
-            return (await replaceIfUnchanged(target, row, after, guarded)) ? after : undefined;
+            return (await replaceIfUnchanged(target, row, after)) ? after : undefined;
           });
           return incremented as T | null;
         },
@@ -649,19 +713,29 @@ function isExactString(clause: CleanedWhere): clause is CleanedWhere & { value: 
   );
 }
 
-/** An index that can narrow the query: every clause must hold, and one names an indexed field. */
+/** The index that serves one of the exact clauses, if any. */
 function indexLookup(
-  where: readonly CleanedWhere[],
+  exact: readonly (CleanedWhere & { value: string })[],
   indexed: readonly { index: IndexName; field: string }[],
 ): { index: IndexName; field: string; value: string } | undefined {
-  if (where.some((clause) => clause.connector === 'OR')) return undefined;
-  for (const clause of where) {
-    const match = indexed.find(({ field }) => field === clause.field);
-    if (match !== undefined && isExactString(clause) && clause.value !== '') {
-      return { ...match, value: clause.value };
-    }
+  for (const { field, value } of exact) {
+    const match = indexed.find((candidate) => candidate.field === field);
+    if (match !== undefined && value !== '') return { ...match, value };
   }
   return undefined;
+}
+
+/** A field stored under one of the adapter's own attributes would be lost. */
+function refuseReservedNames(schema: BetterAuthDBSchema): void {
+  for (const [model, { fields }] of Object.entries(schema)) {
+    for (const [field, { fieldName = field }] of Object.entries(fields)) {
+      if (STORAGE_ATTRIBUTES.includes(fieldName)) {
+        throw new Error(
+          `The field ${field} of ${model} is stored as "${fieldName}", which the DynamoDB adapter uses itself; give it another \`fieldName\``,
+        );
+      }
+    }
+  }
 }
 
 /** A counter that is absent starts at zero; DynamoDB cannot add to a stored null. */
@@ -700,19 +774,11 @@ async function countWritten(writes: Promise<Row | undefined>[]): Promise<number>
   return (await Promise.all(writes)).filter((row) => row !== undefined).length;
 }
 
-/** What a rejected write means; any other error is thrown again. */
-function failedWrite(error: unknown): WriteResult {
-  if (!(error instanceof Error)) throw error;
-  if (error.name === 'ConditionalCheckFailedException') return 'stale';
-  if (error.name === 'TransactionConflictException') return 'busy';
-  if (error.name === 'TransactionCanceledException') {
-    const { CancellationReasons = [] } = error as { CancellationReasons?: { Code?: string }[] };
-    const [row, ...markers] = CancellationReasons.map(({ Code }) => Code);
-    if (row === 'ConditionalCheckFailed') return 'stale';
-    if (markers.includes('ConditionalCheckFailed')) return 'duplicate';
-    if ([row, ...markers].includes('TransactionConflict')) return 'busy';
-  }
-  throw error;
+/** Why each operation of a cancelled transaction failed; any other error is thrown again. */
+function cancellationCodes(error: unknown): (string | undefined)[] {
+  if (!(error instanceof Error) || error.name !== 'TransactionCanceledException') throw error;
+  const { CancellationReasons = [] } = error as { CancellationReasons?: { Code?: string }[] };
+  return CancellationReasons.map(({ Code }) => Code);
 }
 
 /** Waits a random time before a retry, longer after each one, so that writers spread out. */
